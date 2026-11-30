@@ -94,9 +94,14 @@ function publicPacket(packet) {
 
 module.exports = function mountPackets(app, { keysMatch, runAsUid }) {
   fs.mkdirSync(PACKETS_DIR, { recursive: true });
+  // On Railway, packets must sit on a mounted volume: the container's own disk is wiped on every
+  // deploy, which would lose packets Xano is still reading.
+  const missingVolume = Boolean(process.env.RAILWAY_ENVIRONMENT) && !process.env.PACKETS_DIR;
+  if (missingVolume) console.error("PACKETS_DIR is not set: packet endpoints are disabled until a volume is mounted.");
 
   function requireKey(req, res, next) {
     const expected = (process.env.CONVERTER_API_KEY || "").trim();
+    if (missingVolume) return res.status(503).json({ error: "Packet endpoints need PACKETS_DIR (a mounted volume)." });
     if (!expected) return res.status(503).json({ error: "Packet endpoints need CONVERTER_API_KEY to be set." });
     if (keysMatch(req.get("X-Converter-Key"), expected)) return next();
     return res.status(401).json({ error: "Missing or invalid X-Converter-Key header." });
@@ -114,6 +119,7 @@ module.exports = function mountPackets(app, { keysMatch, runAsUid }) {
 
   // Resolves the bearer token to an open packet BEFORE any upload bytes are read.
   async function requireToken(req, res, next) {
+    if (missingVolume) return res.status(503).json({ error: "Packet uploads are not available right now." });
     const match = /^Bearer\s+([A-Za-z0-9_-]{20,200})$/.exec(req.get("Authorization") || "");
     const id = String(req.get("X-Packet-Id") || req.query.packet_id || "");
     const packet = match ? await readPacket(id) : null;
@@ -270,8 +276,9 @@ module.exports = function mountPackets(app, { keysMatch, runAsUid }) {
     if (!file) return res.status(404).json({ error: "Packet file not found." });
     const key = `${packet.id}/${file.file_id}`;
     let manifest = running.has(key) ? null : await readManifest(packet.id, file.file_id);
-    const retryFailed = manifest && !manifest.ok && (manifest.error === "timeout" || manifest.error === "expand_failed") && req.query.retry === "1";
-    if (manifest && !retryFailed) return manifestResponse(res, packet, file, manifest);
+    // A run that crashed or timed out is tried again; a guardrail rejection (422) is final.
+    const crashed = manifest && !manifest.ok && (manifest.error === "timeout" || manifest.error === "expand_failed");
+    if (manifest && !crashed) return manifestResponse(res, packet, file, manifest);
 
     const job = runExpand(packet, file);
     const finished = await Promise.race([job.then(() => true), new Promise((r) => setTimeout(() => r(false), EXPAND_WAIT_MS))]);
