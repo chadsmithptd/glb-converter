@@ -22,7 +22,8 @@ function keysMatch(given, expected) {
 
 app.use("/api", (req, res, next) => {
   const expected = (process.env.CONVERTER_API_KEY || "").trim();
-  if (!expected || req.path === "/health" || req.method === "OPTIONS") return next();
+  // /packets/upload is called from the browser with the packet's own upload token (packets.js).
+  if (!expected || req.path === "/health" || req.path === "/packets/upload" || req.method === "OPTIONS") return next();
   if (keysMatch(req.get("X-Converter-Key"), expected)) return next();
   return res.status(401).json({ error: "Missing or invalid X-Converter-Key header." });
 });
@@ -556,6 +557,9 @@ app.post("/api/convert-dwg-to-pdf", upload.single("dwgFile"), async (req, res) =
     if (workDir) fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+// Packet uploads (large customer packets unpacked here for Rhino's intake). See packets.js.
+require("./packets")(app, { keysMatch, runAsUid: DWG_RUN_AS });
 
 const port = Number(process.env.PORT || 3000);
 app.listen(port, "0.0.0.0", () => {
