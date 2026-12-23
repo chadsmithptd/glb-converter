@@ -9,6 +9,9 @@
 //   POST   /api/packets/:id/files/:fileId/expand          key    unpack one zip -> manifest (202 while running)
 //   GET    /api/packets/:id/files/:fileId/members/:index  key    one unpacked file
 //   DELETE /api/packets/:id                               key    remove everything
+//   POST   /api/packets/import                            key    {url, filename, reference?}: new closed
+//                                                                packet holding one zip downloaded from Xano
+//                                                                storage (emailed zips Xano can't unpack)
 //
 // "key" = X-Converter-Key, which these routes require even if CONVERTER_API_KEY were unset (they
 // serve customer files). The upload route takes the packet's own bearer token instead, because the
@@ -29,6 +32,11 @@ const MAX_FILES_PER_PACKET = 50;
 const EXPAND_TIMEOUT_MS = 10 * 60 * 1000;
 const EXPAND_WAIT_MS = 20000;
 const ID_RE = /^[a-f0-9]{32}$/;
+const IMPORT_TIMEOUT_MS = 5 * 60 * 1000;
+const IMPORT_MAX_REDIRECTS = 3;
+// Hosts /api/packets/import may download from: Xano instances, and Xano's file storage bucket
+// (a vault link answers 303 to storage.googleapis.com/<instance host>/vault/...).
+const DEFAULT_IMPORT_HOSTS = "*.xano.io";
 
 function newId() {
   return crypto.randomBytes(16).toString("hex");
@@ -90,6 +98,58 @@ function publicPacket(packet) {
     token_expires_at: packet.token_expires_at,
     files: (packet.files || []).map(publicFile)
   };
+}
+
+function hostMatches(host, patterns) {
+  const h = String(host || "").toLowerCase();
+  return patterns.some((p) => (p.startsWith("*.") ? h.endsWith(p.slice(1)) && h.length > p.length - 1 : h === p));
+}
+
+// https only, and only from an allowed Xano host or that host's folder in Google Cloud Storage.
+function importUrlAllowed(url) {
+  const patterns = (process.env.PACKET_IMPORT_HOSTS || DEFAULT_IMPORT_HOSTS)
+    .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443")) return false;
+  if (hostMatches(url.hostname, patterns)) return true;
+  if (url.hostname.toLowerCase() === "storage.googleapis.com") {
+    return hostMatches(url.pathname.split("/")[1] || "", patterns);
+  }
+  return false;
+}
+
+// Downloads url to dest (following up to 3 redirects, each re-checked), capped at MAX_UPLOAD_BYTES.
+async function downloadTo(startUrl, dest) {
+  const { Readable, Transform } = require("stream");
+  const { pipeline } = require("stream/promises");
+  let url = startUrl;
+  const signal = AbortSignal.timeout(IMPORT_TIMEOUT_MS);
+  for (let hop = 0; hop <= IMPORT_MAX_REDIRECTS; hop += 1) {
+    if (!importUrlAllowed(url)) {
+      throw Object.assign(new Error(`Downloads are not allowed from ${url.hostname}.`), { statusCode: 400 });
+    }
+    const resp = await fetch(url, { redirect: "manual", signal });
+    if (resp.status >= 300 && resp.status < 400 && resp.headers.get("location")) {
+      url = new URL(resp.headers.get("location"), url);
+      continue;
+    }
+    if (!resp.ok || !resp.body) {
+      throw Object.assign(new Error(`Download failed (HTTP ${resp.status}).`), { statusCode: 502 });
+    }
+    if (Number(resp.headers.get("content-length") || 0) > MAX_UPLOAD_BYTES) {
+      throw Object.assign(new Error("File is too large."), { statusCode: 413 });
+    }
+    let size = 0;
+    const counter = new Transform({
+      transform(chunk, _enc, cb) {
+        size += chunk.length;
+        if (size > MAX_UPLOAD_BYTES) return cb(Object.assign(new Error("File is too large."), { statusCode: 413 }));
+        return cb(null, chunk);
+      }
+    });
+    await pipeline(Readable.fromWeb(resp.body), counter, fs.createWriteStream(dest));
+    return size;
+  }
+  throw Object.assign(new Error("Too many redirects."), { statusCode: 502 });
 }
 
 module.exports = function mountPackets(app, { keysMatch, runAsUid }) {
@@ -172,6 +232,43 @@ module.exports = function mountPackets(app, { keysMatch, runAsUid }) {
       return res.status(201).json({ ...publicPacket(packet), upload_token: token, upload_path: `/api/packets/upload?packet_id=${id}` });
     } catch (err) {
       return res.status(500).json({ error: "Could not create packet", details: err.message });
+    }
+  });
+
+  // An emailed zip already stored in Xano, handed over when Xano's own unzip fails. The packet is
+  // closed from the start (no upload token); Xano then uses /expand and /members like any packet.
+  app.post("/api/packets/import", requireKey, async (req, res) => {
+    const body = req.body || {};
+    let url;
+    try {
+      url = new URL(String(body.url || ""));
+    } catch (_) {
+      return res.status(400).json({ error: "url must be a full https link." });
+    }
+    if (!importUrlAllowed(url)) return res.status(400).json({ error: `Downloads are not allowed from ${url.hostname || "that link"}.` });
+    const id = newId();
+    const fileId = newId();
+    const dir = packetDir(id);
+    try {
+      await fs.promises.mkdir(path.join(dir, "uploads"), { recursive: true });
+      const size = await downloadTo(url, path.join(dir, "uploads", `${fileId}.zip`));
+      const now = new Date().toISOString();
+      const packet = {
+        id,
+        reference: String(body.reference || "").slice(0, 200) || null,
+        created_at: now,
+        token_sha256: null,
+        token_expires_at: now,
+        closed: true,
+        imported_from: url.hostname,
+        files: [{ file_id: fileId, filename: path.basename(String(body.filename || "import.zip")).slice(0, 255) || "import.zip", size, uploaded_at: now }]
+      };
+      await writePacket(packet);
+      return res.status(201).json(publicPacket(packet));
+    } catch (err) {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+      const status = err.statusCode || (err.name === "TimeoutError" ? 504 : 502);
+      return res.status(status).json({ error: "Could not import the zip.", details: err.message });
     }
   });
 
