@@ -641,6 +641,15 @@ namespace
         std::vector<double> bandAreaNative;   // surface area whose local thickness < limit
     };
 
+    // Tight box of the real (trimmed) geometry. BRepBndLib::Add bounds B-spline faces by their
+    // control points, which can sit tens of thousands of inches away on NX exports (Z034812-001
+    // measured 18,952 in long); AddOptimal measures the shape itself.
+    void addTightBox(const TopoDS_Shape& shape, Bnd_Box& box)
+    {
+        BRepBndLib::AddOptimal(shape, box, Standard_False, Standard_False);
+    }
+
+
     // Local wall thickness by ray casting. Points are sampled on every face (UV grid cell
     // centers inside the face boundary); from each, a ray goes into the material (opposite
     // the outward normal) and the distance to the face it exits through is the local
@@ -657,7 +666,7 @@ namespace
             return r;
 
         Bnd_Box box;
-        BRepBndLib::Add(shape, box);
+        addTightBox(shape, box);
         if (box.IsVoid())
             return r;
         double x0, y0, z0, x1, y1, z1;
@@ -939,7 +948,7 @@ namespace
     double computeLinearDeflection(const TopoDS_Shape& shape)
     {
         Bnd_Box bbox;
-        BRepBndLib::Add(shape, bbox);
+        addTightBox(shape, bbox);
         if (bbox.IsVoid())
             return 0.1;
 
@@ -964,6 +973,29 @@ namespace
         constexpr double angularDeflection = 0.1;
         BRepMesh_IncrementalMesh mesher(shape, linearDeflection, Standard_True, angularDeflection, Standard_True);
         mesher.Perform();
+    }
+
+    // The reported size: box of the meshed shape's triangulation nodes. Even AddOptimal can stay
+    // loose on some trimmed B-spline faces (Z037781-001 measured 12.0 in tall vs 7.25 in real);
+    // mesh nodes lie on the actual faces. Falls back to addTightBox if meshing produced nothing.
+    void addMeshedBox(const TopoDS_Shape& shape, Bnd_Box& box)
+    {
+        meshForExport(shape);
+        Bnd_Box meshed;
+        for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next())
+        {
+            TopLoc_Location loc;
+            const Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(TopoDS::Face(f.Current()), loc);
+            if (tri.IsNull())
+                continue;
+            const gp_Trsf trsf = loc.Transformation();
+            for (Standard_Integer i = 1; i <= tri->NbNodes(); ++i)
+                meshed.Add(tri->Node(i).Transformed(trsf));
+        }
+        if (meshed.IsVoid())
+            addTightBox(shape, box);
+        else
+            box.Add(meshed);
     }
 
     // The solid a lathe leaves before any second (mill) op: the part's outer profile revolved
@@ -1411,7 +1443,7 @@ namespace
         const double volumeNative = std::abs(volProps.Mass());
 
         Bnd_Box bbox;
-        BRepBndLib::Add(shape, bbox);
+        addMeshedBox(shape, bbox);
         Standard_Real xMin = 0.0, yMin = 0.0, zMin = 0.0, xMax = 0.0, yMax = 0.0, zMax = 0.0;
         const bool hasBbox = !bbox.IsVoid();
         if (hasBbox)
